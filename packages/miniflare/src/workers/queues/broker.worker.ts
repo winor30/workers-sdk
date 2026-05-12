@@ -209,8 +209,12 @@ function formatQueueResponse(
 }
 
 interface PendingFlush {
-	immediate: boolean;
 	timeout: TimerHandle;
+}
+
+interface PendingBatch {
+	messages: QueueMessage[];
+	metadata: MessageBatchMetadata;
 }
 
 type QueueBrokerObjectEnv = MiniflareDurableObjectEnv & {
@@ -229,6 +233,8 @@ export class QueueBrokerObject extends MiniflareDurableObject<QueueBrokerObjectE
 	readonly #consumers: Record<string, QueueConsumer | undefined>;
 	readonly #messages: QueueMessage[] = [];
 	#pendingFlush?: PendingFlush;
+	#pendingPartialFlushReady = false;
+	#inFlightFlushes = 0;
 	#backlogBytes = 0;
 
 	constructor(state: DurableObjectState, env: QueueBrokerObjectEnv) {
@@ -277,134 +283,177 @@ export class QueueBrokerObject extends MiniflareDurableObject<QueueBrokerObjectE
 		return maybeService.queue(this.name, messages, metadata);
 	}
 
-	#flush = async () => {
-		const consumer = this.#maybeConsumer;
-		assert(consumer !== undefined);
-
-		const batchSize = consumer.maxBatchSize ?? DEFAULT_BATCH_SIZE;
-		const maxAttempts = (consumer.maxRetries ?? DEFAULT_RETRIES) + 1;
-		const maxAttemptsS = maxAttempts === 1 ? "" : "s";
-
-		// Extract and dispatch a batch
-		const batch = this.#messages.splice(0, batchSize);
-		this.#backlogBytes -= batch.reduce((total, msg) => total + msg.bytes, 0);
-		const metadata: MessageBatchMetadata = {
-			metrics: {
-				backlogCount: this.#messages.length,
-				backlogBytes: this.#backlogBytes,
-				oldestMessageTimestamp: this.#messages[0]?.timestamp,
-			},
-		};
-		const startTime = Date.now();
-		let endTime: number;
-		let response: FetcherQueueResult;
-		try {
-			response = await this.#dispatchBatch(
-				consumer.workerName,
-				batch,
-				metadata
-			);
-			endTime = Date.now();
-		} catch (e: any) {
-			endTime = Date.now();
-			await this.logWithLevel(LogLevel.ERROR, String(e));
-			response = exceptionQueueResponse;
+	#releaseFlushSlot() {
+		this.#inFlightFlushes--;
+		if (this.#messages.length > 0) {
+			this.#ensurePendingFlush();
 		}
+	}
 
-		// Get messages to retry. If dispatching the batch failed for any reason,
-		// retry all messages.
-		const retryAll = response.retryBatch.retry || response.outcome !== "ok";
-		const retryMessages = new Map(
-			response.retryMessages?.map((r) => [r.msgId, r.delaySeconds])
-		);
-		const globalDelay =
-			response.retryBatch.delaySeconds ?? consumer.retryDelay ?? 0;
+	#dispatchBatchMessages = async (pendingBatch: PendingBatch) => {
+		let slotReleased = false;
+		try {
+			const consumer = this.#maybeConsumer;
+			assert(consumer !== undefined);
+			const { messages: batch, metadata } = pendingBatch;
 
-		let failedMessages = 0;
-		const toDeadLetterQueue: QueueMessage[] = [];
-		for (const message of batch) {
-			if (retryAll || retryMessages.has(message.id)) {
-				failedMessages++;
-				const failedAttempts = message.incrementFailedAttempts();
-				if (failedAttempts < maxAttempts) {
-					await this.logWithLevel(
-						LogLevel.DEBUG,
-						`Retrying message "${message.id}" on queue "${this.name}"...`
-					);
+			const maxAttempts = (consumer.maxRetries ?? DEFAULT_RETRIES) + 1;
+			const maxAttemptsS = maxAttempts === 1 ? "" : "s";
 
-					const fn = () => {
-						this.#messages.push(message);
-						this.#backlogBytes += message.bytes;
-						this.#ensurePendingFlush();
-					};
-					const delay = retryMessages.get(message.id) ?? globalDelay;
-					this.timers.setTimeout(fn, delay * 1000);
-				} else if (consumer.deadLetterQueue !== undefined) {
-					await this.logWithLevel(
-						LogLevel.WARN,
-						`Moving message "${message.id}" on queue "${this.name}" to dead letter queue "${consumer.deadLetterQueue}" after ${maxAttempts} failed attempt${maxAttemptsS}...`
-					);
-					toDeadLetterQueue.push(message);
-				} else {
-					await this.logWithLevel(
-						LogLevel.WARN,
-						`Dropped message "${message.id}" on queue "${this.name}" after ${maxAttempts} failed attempt${maxAttemptsS}!`
-					);
+			const startTime = Date.now();
+			let endTime: number;
+			let response: FetcherQueueResult;
+			try {
+				response = await this.#dispatchBatch(
+					consumer.workerName,
+					batch,
+					metadata
+				);
+				endTime = Date.now();
+			} catch (e: any) {
+				endTime = Date.now();
+				await this.logWithLevel(LogLevel.ERROR, String(e));
+				response = exceptionQueueResponse;
+			}
+
+			// Get messages to retry. If dispatching the batch failed for any reason,
+			// retry all messages.
+			const retryAll = response.retryBatch.retry || response.outcome !== "ok";
+			const retryMessages = new Map(
+				response.retryMessages?.map((r) => [r.msgId, r.delaySeconds])
+			);
+			const globalDelay =
+				response.retryBatch.delaySeconds ?? consumer.retryDelay ?? 0;
+
+			let failedMessages = 0;
+			const toDeadLetterQueue: QueueMessage[] = [];
+			for (const message of batch) {
+				if (retryAll || retryMessages.has(message.id)) {
+					failedMessages++;
+					const failedAttempts = message.incrementFailedAttempts();
+					if (failedAttempts < maxAttempts) {
+						await this.logWithLevel(
+							LogLevel.DEBUG,
+							`Retrying message "${message.id}" on queue "${this.name}"...`
+						);
+
+						const fn = () => {
+							this.#messages.push(message);
+							this.#backlogBytes += message.bytes;
+							this.#ensurePendingFlush();
+						};
+						const delay = retryMessages.get(message.id) ?? globalDelay;
+						this.timers.setTimeout(fn, delay * 1000);
+					} else if (consumer.deadLetterQueue !== undefined) {
+						await this.logWithLevel(
+							LogLevel.WARN,
+							`Moving message "${message.id}" on queue "${this.name}" to dead letter queue "${consumer.deadLetterQueue}" after ${maxAttempts} failed attempt${maxAttemptsS}...`
+						);
+						toDeadLetterQueue.push(message);
+					} else {
+						await this.logWithLevel(
+							LogLevel.WARN,
+							`Dropped message "${message.id}" on queue "${this.name}" after ${maxAttempts} failed attempt${maxAttemptsS}!`
+						);
+					}
 				}
 			}
-		}
-		const acked = batch.length - failedMessages;
-		await this.logWithLevel(
-			LogLevel.INFO,
-			formatQueueResponse(this.name, acked, batch.length, endTime - startTime)
-		);
+			const acked = batch.length - failedMessages;
+			await this.logWithLevel(
+				LogLevel.INFO,
+				formatQueueResponse(this.name, acked, batch.length, endTime - startTime)
+			);
 
-		// Ensure we flush again if we still have messages.
-		this.#pendingFlush = undefined;
-		if (this.#messages.length > 0) this.#ensurePendingFlush();
+			this.#releaseFlushSlot();
+			slotReleased = true;
 
-		if (toDeadLetterQueue.length > 0) {
-			// If we have messages to move to a dead letter queue, do so
-			const name = consumer.deadLetterQueue;
-			assert(name !== undefined);
-			const ns = this.env[SharedBindings.DURABLE_OBJECT_NAMESPACE_OBJECT];
-			const id = ns.idFromName(name);
-			const stub = ns.get(id);
-			const cf: MiniflareDurableObjectCf = { miniflare: { name } };
-			const batchRequest: QueuesOutgoingBatchRequest = {
-				messages: toDeadLetterQueue.map(serialise),
-			};
-			const res = await stub.fetch("http://placeholder/batch", {
-				method: "POST",
-				body: JSON.stringify(batchRequest),
-				cf: cf as Record<string, unknown>,
-			});
-			assert(res.ok);
+			if (toDeadLetterQueue.length > 0) {
+				// If we have messages to move to a dead letter queue, do so
+				const name = consumer.deadLetterQueue;
+				assert(name !== undefined);
+				const ns = this.env[SharedBindings.DURABLE_OBJECT_NAMESPACE_OBJECT];
+				const id = ns.idFromName(name);
+				const stub = ns.get(id);
+				const cf: MiniflareDurableObjectCf = { miniflare: { name } };
+				const batchRequest: QueuesOutgoingBatchRequest = {
+					messages: toDeadLetterQueue.map(serialise),
+				};
+				const res = await stub.fetch("http://placeholder/batch", {
+					method: "POST",
+					body: JSON.stringify(batchRequest),
+					cf: cf as Record<string, unknown>,
+				});
+				assert(res.ok);
+			}
+		} finally {
+			if (!slotReleased) {
+				this.#releaseFlushSlot();
+			}
 		}
 	};
+
+	#startFlush(batchSize: number) {
+		const batch = this.#messages.splice(0, batchSize);
+		this.#backlogBytes -= batch.reduce((total, msg) => total + msg.bytes, 0);
+		const pendingBatch: PendingBatch = {
+			messages: batch,
+			metadata: {
+				metrics: {
+					backlogCount: this.#messages.length,
+					backlogBytes: this.#backlogBytes,
+					oldestMessageTimestamp: this.#messages[0]?.timestamp,
+				},
+			},
+		};
+		this.#inFlightFlushes++;
+		this.timers.setTimeout(this.#dispatchBatchMessages, 0, pendingBatch);
+	}
 
 	#ensurePendingFlush() {
 		const consumer = this.#maybeConsumer;
 		assert(consumer !== undefined);
 
-		const batchSize = consumer.maxBatchSize ?? DEFAULT_BATCH_SIZE;
+		const batchSize = Math.max(consumer.maxBatchSize ?? DEFAULT_BATCH_SIZE, 1);
 		const batchTimeout = consumer.maxBatchTimeout ?? DEFAULT_BATCH_TIMEOUT;
-		const batchHasSpace = this.#messages.length < batchSize;
-
+		const maxConcurrency = consumer.maxConcurrency ?? 1;
 		if (this.#pendingFlush !== undefined) {
-			// If we have a pending immediate flush, or a delayed flush we haven't
-			// filled the batch for yet, just wait for it
-			if (this.#pendingFlush.immediate || batchHasSpace) return;
-			// Otherwise, the batch is full, so clear the existing timeout, and
-			// register an immediate flush
+			if (
+				this.#messages.length < batchSize ||
+				this.#inFlightFlushes >= maxConcurrency
+			) {
+				return;
+			}
 			this.timers.clearTimeout(this.#pendingFlush.timeout);
 			this.#pendingFlush = undefined;
 		}
 
-		// Register a new flush timeout with the appropriate delay
-		const delay = batchHasSpace ? batchTimeout * 1000 : 0;
-		const timeout = this.timers.setTimeout(this.#flush, delay);
-		this.#pendingFlush = { immediate: delay === 0, timeout };
+		while (
+			this.#inFlightFlushes < maxConcurrency &&
+			this.#messages.length >= batchSize
+		) {
+			this.#startFlush(batchSize);
+		}
+
+		if (
+			this.#pendingPartialFlushReady &&
+			this.#inFlightFlushes < maxConcurrency &&
+			this.#messages.length > 0
+		) {
+			this.#pendingPartialFlushReady = false;
+			this.#startFlush(batchSize);
+		}
+		if (this.#messages.length === 0) {
+			this.#pendingPartialFlushReady = false;
+		}
+
+		if (this.#inFlightFlushes < maxConcurrency && this.#messages.length > 0) {
+			const timeout = this.timers.setTimeout(() => {
+				this.#pendingFlush = undefined;
+				this.#pendingPartialFlushReady = true;
+				this.#ensurePendingFlush();
+			}, batchTimeout * 1000);
+			this.#pendingFlush = { timeout };
+		}
 	}
 
 	#enqueue(messages: QueueIncomingMessage[], globalDelay = 0) {

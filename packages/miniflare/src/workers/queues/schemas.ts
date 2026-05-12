@@ -27,6 +27,7 @@ export const QueueConsumerOptionsSchema = /* @__PURE__ */ z
 		// https://developers.cloudflare.com/queues/platform/limits/
 		maxBatchSize: z.number().min(0).max(100).optional(),
 		maxBatchTimeout: z.number().min(0).max(60).optional(), // seconds
+		maxConcurrency: z.number().int().min(1).max(250).nullable().optional(),
 		maxRetires: z.number().min(0).max(100).optional(), // deprecated
 		maxRetries: z.number().min(0).max(100).optional(),
 		deadLetterQueue: z.ostring(),

@@ -1,3 +1,4 @@
+import { setTimeout } from "node:timers/promises";
 import {
 	DeferredPromise,
 	LogLevel,
@@ -65,6 +66,207 @@ test("maxBatchTimeout validation", async ({ expect }) => {
 	}
 	expect(error?.code).toEqual("ERR_VALIDATION");
 	expect(error?.message).toMatch(/Number must be less than or equal to 60/);
+});
+
+test("maxConcurrency validation", async ({ expect }) => {
+	const mf = new Miniflare({
+		queueConsumers: {
+			QUEUE: { maxConcurrency: 1 },
+			OTHER_QUEUE: { maxConcurrency: 250 },
+			NULL_QUEUE: { maxConcurrency: null },
+		},
+		modules: true,
+		script: "",
+	});
+	useDispose(mf);
+
+	let tooLow: MiniflareCoreError | undefined = undefined;
+	try {
+		new Miniflare({
+			queueConsumers: {
+				QUEUE: { maxConcurrency: 0 },
+			},
+			modules: true,
+			script: "",
+		});
+	} catch (e) {
+		tooLow = e as MiniflareCoreError;
+	}
+	expect(tooLow?.code).toEqual("ERR_VALIDATION");
+	expect(tooLow?.message).toMatch(/Number must be greater than or equal to 1/);
+
+	let tooHigh: MiniflareCoreError | undefined = undefined;
+	try {
+		new Miniflare({
+			queueConsumers: {
+				QUEUE: { maxConcurrency: 251 },
+			},
+			modules: true,
+			script: "",
+		});
+	} catch (e) {
+		tooHigh = e as MiniflareCoreError;
+	}
+	expect(tooHigh?.code).toEqual("ERR_VALIDATION");
+	expect(tooHigh?.message).toMatch(/Number must be less than or equal to 250/);
+
+	let notInteger: MiniflareCoreError | undefined = undefined;
+	try {
+		new Miniflare({
+			queueConsumers: {
+				QUEUE: { maxConcurrency: 1.5 },
+			},
+			modules: true,
+			script: "",
+		});
+	} catch (e) {
+		notInteger = e as MiniflareCoreError;
+	}
+	expect(notInteger?.code).toEqual("ERR_VALIDATION");
+	expect(notInteger?.message).toMatch(/Expected integer/);
+});
+
+test("limits concurrent queue consumer batches", async ({ expect }) => {
+	const started: string[] = [];
+	const startedPromises = [
+		new DeferredPromise<void>(),
+		new DeferredPromise<void>(),
+		new DeferredPromise<void>(),
+	];
+	const releaseResolvers: (() => void)[] = [];
+
+	const mf = new Miniflare({
+		queueProducers: ["QUEUE"],
+		queueConsumers: {
+			QUEUE: { maxBatchSize: 1, maxBatchTimeout: 0, maxConcurrency: 2 },
+		},
+		serviceBindings: {
+			async REPORTER(request) {
+				started.push(await request.text());
+				startedPromises[started.length - 1]?.resolve();
+				const release = new DeferredPromise<void>();
+				releaseResolvers.push(() => release.resolve());
+				await release;
+				return new Response();
+			},
+		},
+		modules: true,
+		script: `export default {
+      async fetch(request, env, ctx) {
+        await env.QUEUE.sendBatch(["msg1", "msg2", "msg3"].map((body) => ({ body })));
+        return new Response(null, { status: 204 });
+      },
+      async queue(batch, env, ctx) {
+        await env.REPORTER.fetch("http://localhost", {
+          method: "POST",
+          body: batch.messages[0].body,
+        });
+      }
+    }`,
+	});
+	useDispose(mf);
+	const object = await getControlStub(mf, "QUEUE");
+
+	await mf.dispatchFetch("http://localhost");
+	await Promise.race([
+		Promise.all([startedPromises[0], startedPromises[1]]),
+		setTimeout(1_000).then(() => {
+			throw new Error("Expected two queue batches to start");
+		}),
+	]);
+	expect(started).toEqual(["msg1", "msg2"]);
+	const thirdBatch = await Promise.race([
+		startedPromises[2].then(() => "started"),
+		setTimeout(50).then(() => "not-started"),
+	]);
+	expect(thirdBatch).toBe("not-started");
+
+	releaseResolvers[0]?.();
+	await Promise.race([
+		startedPromises[2],
+		setTimeout(1_000).then(() => {
+			throw new Error("Expected third queue batch to start after a slot freed");
+		}),
+	]);
+	expect(started).toEqual(["msg1", "msg2", "msg3"]);
+
+	for (const release of releaseResolvers) {
+		release();
+	}
+	await object.waitForFakeTasks();
+});
+
+test("serializes queue consumer batches when maxConcurrency is 1", async ({
+	expect,
+}) => {
+	const started: string[] = [];
+	const startedPromises = [
+		new DeferredPromise<void>(),
+		new DeferredPromise<void>(),
+	];
+	const releaseResolvers: (() => void)[] = [];
+
+	const mf = new Miniflare({
+		queueProducers: ["QUEUE"],
+		queueConsumers: {
+			QUEUE: { maxBatchSize: 1, maxBatchTimeout: 0, maxConcurrency: 1 },
+		},
+		serviceBindings: {
+			async REPORTER(request) {
+				started.push(await request.text());
+				startedPromises[started.length - 1]?.resolve();
+				const release = new DeferredPromise<void>();
+				releaseResolvers.push(() => release.resolve());
+				await release;
+				return new Response();
+			},
+		},
+		modules: true,
+		script: `export default {
+      async fetch(request, env, ctx) {
+        await env.QUEUE.sendBatch(["msg1", "msg2"].map((body) => ({ body })));
+        return new Response(null, { status: 204 });
+      },
+      async queue(batch, env, ctx) {
+        await env.REPORTER.fetch("http://localhost", {
+          method: "POST",
+          body: batch.messages[0].body,
+        });
+      }
+    }`,
+	});
+	useDispose(mf);
+	const object = await getControlStub(mf, "QUEUE");
+
+	await mf.dispatchFetch("http://localhost");
+	await Promise.race([
+		startedPromises[0],
+		setTimeout(1_000).then(() => {
+			throw new Error("Expected first queue batch to start");
+		}),
+	]);
+	expect(started).toEqual(["msg1"]);
+	const secondBatch = await Promise.race([
+		startedPromises[1].then(() => "started"),
+		setTimeout(50).then(() => "not-started"),
+	]);
+	expect(secondBatch).toBe("not-started");
+
+	releaseResolvers[0]?.();
+	await Promise.race([
+		startedPromises[1],
+		setTimeout(1_000).then(() => {
+			throw new Error(
+				"Expected second queue batch to start after the first finished"
+			);
+		}),
+	]);
+	expect(started).toEqual(["msg1", "msg2"]);
+
+	for (const release of releaseResolvers) {
+		release();
+	}
+	await object.waitForFakeTasks();
 });
 
 test("flushes partial and full batches", async ({ expect }) => {
